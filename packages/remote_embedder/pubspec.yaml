@@ -1,0 +1,22 @@
+name: remote_embedder
+description: Run a Flutter web app once, in a persistent Chrome extension offscreen document, and project it into the popup and other extension pages.
+version: 0.1.0
+repository: https://github.com/willmartian/flutter-remote-embedder
+publish_to: none
+
+environment:
+  sdk: ^3.10.0
+  flutter: ">=3.38.0"
+
+platforms:
+  web:
+
+dependencies:
+  flutter:
+    sdk: flutter
+  args: ^2.6.0
+  path: ^1.9.0
+  yaml: ^3.1.2
+
+dev_dependencies:
+  flutter_lints: ^6.0.0

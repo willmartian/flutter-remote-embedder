@@ -1,0 +1,13 @@
+{
+  "manifest_version": 3,
+  "name": "My Flutter Extension",
+  "version": "0.1.0",
+  "description": "A Flutter engine lives in a persistent offscreen document. The popup is a thin remote view.",
+  "minimum_chrome_version": "116",
+  "permissions": ["offscreen", "storage"],
+  "background": { "service_worker": "background.js" },
+  "action": { "default_popup": "popup.html", "default_title": "My Flutter Extension" },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
+  }
+}
