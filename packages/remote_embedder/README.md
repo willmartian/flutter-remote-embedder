@@ -6,8 +6,22 @@ offscreen document, projected into extension pages through a
 
 ## Setup
 
+The package is not on pub.dev. Depend on it by git, pinned to a commit once
+you rely on it:
+
+```yaml
+dependencies:
+  remote_embedder:
+    git:
+      url: https://github.com/willmartian/flutter-remote-embedder.git
+      path: packages/remote_embedder
+      ref: main
+```
+
+Then scaffold the extension:
+
 ```sh
-flutter pub add remote_embedder   # or a path/git dependency
+flutter pub get
 dart run remote_embedder init
 ```
 
