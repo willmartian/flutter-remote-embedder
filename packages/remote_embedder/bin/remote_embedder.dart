@@ -65,6 +65,12 @@ class Config {
         entry.key.toString(): {
           'width': (entry.value as YamlMap)['width'] ?? 400,
           'height': (entry.value as YamlMap)['height'] ?? 600,
+          // A dynamic view is a template: each element key gets its own engine
+          // view, removed this long after its last element goes away.
+          if ((entry.value as YamlMap)['dynamic'] == true) ...{
+            'dynamic': true,
+            'keepAliveMs': (entry.value as YamlMap)['keep_alive_ms'] ?? 30000,
+          },
         },
     };
   }
@@ -91,6 +97,7 @@ class Config {
           'clearSnapshot': 'remote-embedder:clear-snapshot',
           'suspendView': 'remote-embedder:suspend',
           'resumeView': 'remote-embedder:resume',
+          'hostDrag': 'remote-embedder:host-drag',
         },
       };
 }

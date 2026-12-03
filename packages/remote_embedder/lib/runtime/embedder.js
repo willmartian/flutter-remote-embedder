@@ -22,11 +22,55 @@
   const pendingFrames = new Map();
   let nextFrameId = 0;
   let frameSerial = 0;
+  // When frames last ran. The engine presents some frames asynchronously, so
+  // pixels can land after the tick that drew them; views keep being captured
+  // for a short while after any frame so those are not missed.
+  let lastFrameAt = -Infinity;
+  const SETTLE_MS = 150;
   window.requestAnimationFrame = (cb) => {
     pendingFrames.set(++nextFrameId, cb);
     return nextFrameId;
   };
   window.cancelAnimationFrame = (id) => pendingFrames.delete(id);
+
+  // ResizeObserver reports at rendering steps too, so here it would never
+  // report at all. The engine learns that a view exists, and how big it is,
+  // only from an observer on the view's host element: views added at boot are
+  // read when the framework starts, but a view added later would never get a
+  // frame, and a resized one would keep its old size. This one reports on
+  // observe(), as the real one would at the next rendering step, and again
+  // whenever the runtime resizes a host (notifyResized).
+  const observersOf = new Map(); // element -> Set<observer>
+  class HiddenDocumentResizeObserver {
+    #callback;
+    #targets = new Set();
+    constructor(callback) {
+      this.#callback = callback;
+    }
+    observe(target) {
+      this.#targets.add(target);
+      if (!observersOf.has(target)) observersOf.set(target, new Set());
+      observersOf.get(target).add(this);
+      setTimeout(() => this.#report(target), 0);
+    }
+    unobserve(target) {
+      this.#targets.delete(target);
+      observersOf.get(target)?.delete(this);
+    }
+    disconnect() {
+      for (const target of this.#targets) observersOf.get(target)?.delete(this);
+      this.#targets.clear();
+    }
+    #report(target) {
+      if (!this.#targets.has(target)) return;
+      this.#callback([{ target, contentRect: target.getBoundingClientRect() }], this);
+    }
+    static notify(target) {
+      for (const observer of observersOf.get(target) ?? []) observer.#report(target);
+    }
+  }
+  window.ResizeObserver = HiddenDocumentResizeObserver;
+  const notifyResized = (element) => HiddenDocumentResizeObserver.notify(element);
 
   // Runs queued engine frame callbacks. Returns how many ran.
   function tick() {
@@ -42,63 +86,106 @@
       }
     }
     frameSerial += callbacks.length;
+    lastFrameAt = performance.now();
     return callbacks.length;
   }
 
   // ---------------------------------------------------------------------------
-  // Views. One host element per configured surface; the engine attaches a
-  // <flutter-view> into each once it has booted.
+  // Views. One host element per surface; the engine attaches a <flutter-view>
+  // into each. A configured view is one surface, made at boot. A view marked
+  // `dynamic` is a template instead: each distinct `key` an element asks for
+  // gets a surface of its own, made on first attach and removed a while after
+  // the last element showing it goes away.
   // ---------------------------------------------------------------------------
-  const views = new Map();
+  const views = new Map(); // surface id -> surface
   let app = null;
+  let documentReady = false;
+  let nextTop = 0;
 
-  for (const [name, size] of Object.entries(config.views)) {
-    views.set(name, {
+  const surfaceId = (name, key) => (key == null ? name : `${name}:${key}`);
+
+  function createSurface(name, key, width, height) {
+    const view = {
+      id: surfaceId(name, key),
       name,
-      width: size.width,
-      height: size.height,
+      key: key ?? null,
+      width,
+      height,
       host: null,
       viewId: null,
-      attached: false,
+      instances: new Set(),
+      lastInputInstance: null,
+      removeTimer: null,
       forceCapture: true,
       capturedSerial: -1,
       lastEditing: null,
       textRev: 0,
       snapshotTimer: null,
       out: new OffscreenCanvas(1, 1),
+    };
+    views.set(view.id, view);
+    if (documentReady) mountSurface(view);
+    return view;
+  }
+
+  // Hosts are stacked so none overlaps another; input is dispatched on each
+  // view's own element, so where a host sits only matters for coordinates.
+  function mountSurface(view) {
+    const host = document.createElement("div");
+    host.id = `remote-embedder-host-${view.id}`;
+    Object.assign(host.style, {
+      position: "absolute",
+      left: "0",
+      top: `${nextTop}px`,
+      width: `${view.width}px`,
+      height: `${view.height}px`,
+      overflow: "hidden",
+      background,
     });
+    nextTop += view.height;
+    document.body.append(host);
+    view.host = host;
+    if (app) addView(view);
+  }
+
+  function addView(view) {
+    if (view.viewId !== null || !view.host) return;
+    view.viewId = app.addView({ hostElement: view.host, initialData: { view: view.name, key: view.key } });
+  }
+
+  function removeSurface(view) {
+    clearTimeout(view.removeTimer);
+    clearTimeout(view.snapshotTimer);
+    if (app && view.viewId !== null) app.removeView(view.viewId);
+    view.host?.remove();
+    views.delete(view.id);
+  }
+
+  // The surface a message is about, made on demand for a dynamic view.
+  function surfaceFor(msg, create) {
+    const id = surfaceId(msg.view, msg.key);
+    const existing = views.get(id);
+    if (existing || !create) return existing ?? null;
+    const template = config.views[msg.view];
+    if (!template?.dynamic || msg.key == null) return null;
+    return createSurface(msg.view, msg.key, msg.width || template.width, msg.height || template.height);
+  }
+
+  for (const [name, size] of Object.entries(config.views)) {
+    if (!size.dynamic) createSurface(name, null, size.width, size.height);
   }
 
   document.addEventListener(
     "DOMContentLoaded",
     () => {
-      let top = 0;
-      for (const view of views.values()) {
-        const host = document.createElement("div");
-        host.id = `remote-embedder-host-${view.name}`;
-        Object.assign(host.style, {
-          position: "absolute",
-          left: "0",
-          top: `${top}px`,
-          width: `${view.width}px`,
-          height: `${view.height}px`,
-          overflow: "hidden",
-          background,
-        });
-        document.body.append(host);
-        view.host = host;
-        top += view.height;
-      }
-      if (app) addViews();
+      documentReady = true;
+      for (const view of views.values()) mountSurface(view);
     },
     { once: true },
   );
 
   function addViews() {
-    for (const view of views.values()) {
-      if (view.viewId !== null || !view.host) continue;
-      view.viewId = app.addView({ hostElement: view.host, initialData: { view: view.name } });
-    }
+    for (const view of views.values()) addView(view);
   }
 
   const flutterView = (view) => view.host?.querySelector("flutter-view") ?? null;
@@ -164,7 +251,7 @@
       reader.onload = () => resolve(reader.result);
       reader.readAsDataURL(blob);
     });
-    await chrome.runtime.sendMessage({ type: MSG.snapshot, view: view.name, snapshot: { dataUrl, bytes: blob.size, at: Date.now() } });
+    await chrome.runtime.sendMessage({ type: MSG.snapshot, view: view.id, snapshot: { dataUrl, bytes: blob.size, at: Date.now() } });
   }
 
   function scheduleSnapshots() {
@@ -176,18 +263,30 @@
   }
 
   // ---------------------------------------------------------------------------
-  // Protocol with remote views. Every message names its view.
+  // Protocol with remote views. Every message names its view, and its key for
+  // a dynamic view; the pair picks the surface.
   // ---------------------------------------------------------------------------
   const channel = new BroadcastChannel(config.channel);
   let bitmapCloneSupported = true;
   const attachListeners = new Set();
 
-  const anyAttached = () => [...views.values()].some((v) => v.attached);
+  // A surface is attached while any element shows it: one tab detaching does
+  // not take it away from another.
+  const isAttached = (view) => view.instances.size > 0;
+  const anyAttached = () => [...views.values()].some(isAttached);
 
-  function setAttached(view, value) {
-    if (view.attached === value) return;
-    view.attached = value;
-    for (const l of attachListeners) l(view.name, value);
+  function attach(view, instance) {
+    clearTimeout(view.removeTimer);
+    const was = isAttached(view);
+    view.instances.add(instance);
+    if (!was) for (const l of attachListeners) l(view.name, true, view.key);
+  }
+
+  function detach(view, instance) {
+    if (!view.instances.delete(instance) || isAttached(view)) return;
+    for (const l of attachListeners) l(view.name, false, view.key);
+    const template = config.views[view.name];
+    if (template?.dynamic) view.removeTimer = setTimeout(() => removeSurface(view), template.keepAliveMs);
   }
 
   function editingState(view) {
@@ -211,8 +310,9 @@
     const editingChanged = JSON.stringify(editing) !== JSON.stringify(view.lastEditing);
     view.lastEditing = editing;
 
-    const payload = { type: "frame", view: view.name, instance, seq, ran, editing: editingChanged ? editing : undefined };
-    if (view.forceCapture || view.capturedSerial < frameSerial) {
+    const payload = { type: "frame", view: view.name, key: view.key, instance, seq, ran, editing: editingChanged ? editing : undefined };
+    const settling = performance.now() - lastFrameAt < SETTLE_MS;
+    if (view.forceCapture || settling || view.capturedSerial < frameSerial) {
       const canvas = capture(view);
       if (canvas) {
         view.forceCapture = false;
@@ -311,23 +411,39 @@
     }
   }
 
+  function resize(view, width, height) {
+    if (!width || !height || (view.width === width && view.height === height)) return;
+    view.width = width;
+    view.height = height;
+    if (view.host) {
+      Object.assign(view.host.style, { width: `${width}px`, height: `${height}px` });
+      notifyResized(view.host);
+    }
+    view.forceCapture = true;
+  }
+
   channel.onmessage = ({ data: msg }) => {
-    const view = views.get(msg.view);
+    const view = surfaceFor(msg, msg.type === "attach");
     if (!view) return;
     switch (msg.type) {
       case "attach":
-        setAttached(view, true);
+        attach(view, msg.instance);
+        resize(view, msg.width, msg.height);
         view.forceCapture = true;
         view.lastEditing = null;
-        channel.postMessage({ type: "attached", view: view.name, instance: msg.instance, hasView: !!flutterView(view) });
+        channel.postMessage({ type: "attached", view: view.name, key: view.key, instance: msg.instance, hasView: !!flutterView(view) });
         break;
       case "detach":
-        setAttached(view, false);
+        detach(view, msg.instance);
+        break;
+      case "resize":
+        resize(view, msg.width, msg.height);
         break;
       case "pull":
         postFrame(view, msg.seq, msg.instance);
         break;
       case "input":
+        view.lastInputInstance = msg.instance;
         inject(view, msg);
         break;
     }
@@ -350,9 +466,18 @@
       return anyAttached();
     },
     get attachedViews() {
-      return [...views.values()].filter((v) => v.attached).map((v) => v.name);
+      return [...new Set([...views.values()].filter(isAttached).map((v) => v.name))];
     },
     addAttachListener: (listener) => attachListeners.add(listener),
+    // Hands the pointer that just went down in a view to the element showing
+    // it, which lets go of it and tells its page where the drag began; the
+    // page follows the pointer from there. `edge` is null to move the
+    // surface, or one of n, ne, e, se, s, sw, w, nw to resize it from that edge.
+    beginHostDrag: (viewId, edge) => {
+      const view = [...views.values()].find((v) => v.viewId === viewId);
+      if (!view?.lastInputInstance) return;
+      channel.postMessage({ type: "hostdrag", view: view.name, key: view.key, instance: view.lastInputInstance, edge: edge ?? null });
+    },
     clearSnapshot: () => {
       for (const view of views.values()) clearTimeout(view.snapshotTimer);
       return chrome.runtime.sendMessage({ type: MSG.clearSnapshot });

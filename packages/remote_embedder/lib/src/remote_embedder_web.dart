@@ -4,6 +4,8 @@ import 'dart:ui_web' as ui_web;
 
 import 'package:flutter/widgets.dart';
 
+import 'host_edge.dart';
+
 @JS('remoteEmbedder')
 external _RemoteEmbedderJS? get _runtime;
 
@@ -14,10 +16,12 @@ extension type _RemoteEmbedderJS(JSObject _) implements JSObject {
   external JSPromise<JSAny?> snapshotNow();
   external void setSnapshotsEnabled(bool enabled);
   external void addAttachListener(JSFunction listener);
+  external void beginHostDrag(int viewId, String? edge);
 }
 
 extension type _InitialData(JSObject _) implements JSObject {
   external JSString? get view;
+  external JSString? get key;
 }
 
 /// Web implementation backed by `window.remoteEmbedder`, which the runtime's
@@ -41,6 +45,15 @@ class RemoteEmbedder {
     if (data == null) return null;
     return (data as _InitialData).view?.toDart;
   }
+
+  static String? viewKey(BuildContext context) {
+    final data = ui_web.views.getInitialData(View.of(context).viewId);
+    if (data == null) return null;
+    return (data as _InitialData).key?.toDart;
+  }
+
+  static void beginHostDrag(BuildContext context, [HostEdge? edge]) =>
+      _runtime?.beginHostDrag(View.of(context).viewId, edge?.name);
 
   static Stream<bool> get onAttachChanged {
     final runtime = _runtime;

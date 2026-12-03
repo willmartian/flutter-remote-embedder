@@ -58,7 +58,54 @@ runWidget(RemoteViewApp(builder: (context) {
 ```
 
 Natively there is one implicit view and `viewName` returns null, so the same
-`main.dart` works everywhere. Views have fixed sizes for now.
+`main.dart` works everywhere.
+
+### Dynamic views
+
+A view marked `dynamic` is a template rather than a single surface: every
+distinct `key` an element asks for gets an engine view of its own, made on the
+first attach and removed `keep_alive_ms` after the last element showing it
+goes away. Use it for surfaces that come and go, one per record, such as notes
+pinned to web pages:
+
+```yaml
+views:
+  note:
+    dynamic: true
+    width: 280                  # default size; an element's width/height win
+    height: 280
+    keep_alive_ms: 60000
+```
+
+```html
+<remote-flutter-view view="note" key="note-42"></remote-flutter-view>
+```
+
+Two elements with the same key show the same surface. On the Dart side,
+`RemoteEmbedder.viewKey(context)` returns the key, so the builder can build
+that record's tree.
+
+### Size
+
+An element's `width` and `height` attributes can change at any time; the
+engine view is resized to match.
+
+### Host drags
+
+A view that draws its own handles can ask its host to move or resize it with
+`RemoteEmbedder.beginHostDrag(context)` (or `beginHostDrag(context, HostEdge.se)`
+for an edge), called on pointer down. The element lets go of the pointer, so
+the app sees it cancelled, and fires a `hostdrag` event; inside an injected
+frame it also posts `{type: "remote-embedder:host-drag", phase, edge, x, y,
+screenX, screenY}` to the page. `phase` is `start`, then `move` and `end` for
+as long as the pointer stays over the element.
+
+A frame cannot follow the pointer past its own edge, and one that moves under
+the pointer reports positions against where it has already moved to. So on
+`start` the page should take over: set the frame's `pointer-events` to `none`,
+lay a transparent sheet over itself, and track the pointer in screen
+coordinates (which mean the same in the frame and the page) until it is
+released. Treat a `move` or `end` from the frame as a fallback.
 
 ## Build
 
@@ -85,6 +132,8 @@ RemoteEmbedder.isActive;          // running inside the embedder's offscreen doc
 RemoteEmbedder.isAttached;        // some remote view is currently open
 RemoteEmbedder.attachedViews;     // their names
 RemoteEmbedder.viewName(context); // which view this widget tree renders
+RemoteEmbedder.viewKey(context);  // which surface of a dynamic view
+RemoteEmbedder.beginHostDrag(context, [edge]);  // let the host move or resize the view
 RemoteEmbedder.onAttachChanged;   // Stream<bool>
 RemoteEmbedder.clearSnapshot();   // call on lock / logout
 RemoteEmbedder.snapshotNow();     // don't wait for the idle debounce
@@ -95,10 +144,11 @@ All calls are no-ops outside the embedder, so `flutter run` keeps working.
 
 ## `<remote-flutter-view>`
 
-Attributes: `view` (default: first configured view), `width`, `height`
-(default from config), `debug` (stats overlay).
+Attributes: `view` (default: first configured view), `key` (required for a
+dynamic view), `width`, `height` (default from config; may change), `debug`
+(stats overlay).
 Properties: `firstFrameMs`, `resumeFrameMs`, `snapshot`. Methods: `suspend()`,
-`resume()`. Events: `firstframe`, `snapshot`, `suspend`, `resume`.
+`resume()`. Events: `firstframe`, `snapshot`, `suspend`, `resume`, `hostdrag`.
 
 A suspended element stops pulling frames and drops its bitmap, while the
 engine keeps running; resuming costs one attach and one frame. The element
@@ -125,13 +175,18 @@ they are visible.
 ## How it works, and what can break
 
 The runtime shims `document.visibilityState`, `document.hasFocus()`,
-`devicePixelRatio`, and `requestAnimationFrame` before the engine loads, since
-hidden documents never get rendering opportunities. Frames are captured by
+`devicePixelRatio`, `requestAnimationFrame` and `ResizeObserver` before the
+engine loads, since hidden documents never get rendering opportunities. The
+engine learns about a view added after boot, and about a resize, only through
+its host's `ResizeObserver`, so the shim reports on `observe()` and whenever
+the runtime resizes a host. CanvasKit can present a frame after the tick that
+drew it, so views keep being captured for a short while after any frame. Frames are captured by
 compositing the engine's `<canvas>` elements from inside its shadow DOM. Input
 is re-dispatched as synthetic DOM events on the engine's view element, and text
 is mirrored through a hidden textarea with a revision counter. These depend on
-Flutter web engine internals; the package is tested against Flutter 3.38.
+Flutter web engine internals; the package is tested against Flutter 3.38 and
+3.47.
 
 Not yet supported: accessibility (the view is a bitmap; a semantics bridge is
-the planned fix), IME composition, resizing views, platform views, Firefox,
+the planned fix), IME composition, platform views, Firefox,
 Safari.

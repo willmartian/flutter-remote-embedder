@@ -47,6 +47,20 @@
     #width = 0;
     #height = 0;
     #resumedAt = 0;
+    // Which surface of a dynamic view this element shows; null for a
+    // configured one.
+    #key = null;
+    // The pointer that is down on the canvas, if any: its id and where it
+    // went down, in this element's coordinates. A host drag can only start
+    // while it is still down.
+    #down = null;
+    // Set from a host drag starting until its pointer is released, while
+    // this element reports the pointer to its host rather than the engine.
+    #handedOff = false;
+
+    static get observedAttributes() {
+      return ["width", "height"];
+    }
 
     /** Milliseconds from element creation to the first live frame, or null. */
     firstFrameMs = null;
@@ -60,11 +74,21 @@
       return this.#name;
     }
 
+    /** Key of the dynamic view surface this element shows, or null. */
+    get key() {
+      return this.#key;
+    }
+
     connectedCallback() {
       this.#name = this.getAttribute("view") ?? Object.keys(config.views)[0];
       const size = config.views[this.#name];
       if (!size) {
         console.error(`[remote-embedder] unknown view "${this.#name}"; configured: ${Object.keys(config.views).join(", ")}`);
+        return;
+      }
+      this.#key = this.getAttribute("key");
+      if (size.dynamic && this.#key == null) {
+        console.error(`[remote-embedder] view "${this.#name}" is dynamic; give the element a key`);
         return;
       }
       const width = Number(this.getAttribute("width")) || size.width;
@@ -107,7 +131,7 @@
 
       this.#channel = new BroadcastChannel(config.channel);
       this.#channel.onmessage = ({ data }) => this.#onMessage(data);
-      window.addEventListener("pagehide", () => this.#post({ type: "detach", view: this.#name }), { once: true });
+      window.addEventListener("pagehide", () => this.#post({ type: "detach" }), { once: true });
       chrome.runtime.sendMessage({ type: MSG.ensureOffscreen }).then(
         () => this.#suspended || this.#attach(),
         () => this.#suspended || this.#attach(),
@@ -119,12 +143,38 @@
       }
     }
 
+    attributeChangedCallback(name, _old, value) {
+      if (!this.#canvas) return; // Not connected yet; connectedCallback reads them.
+      const n = Number(value);
+      if (!n) return;
+      if (name === "width") this.#resize(n, this.#height);
+      if (name === "height") this.#resize(this.#width, n);
+    }
+
+    // Resizes the canvas here and the engine view behind it. Until the engine
+    // draws at the new size the old frame is stretched, which is one frame.
+    #resize(width, height) {
+      if (width === this.#width && height === this.#height) return;
+      this.#width = width;
+      this.#height = height;
+      this.style.width = `${width}px`;
+      this.style.height = `${height}px`;
+      this.#canvas.style.width = `${width}px`;
+      this.#canvas.style.height = `${height}px`;
+      if (!this.#suspended) {
+        const dpr = config.devicePixelRatio;
+        this.#canvas.width = width * dpr;
+        this.#canvas.height = height * dpr;
+      }
+      this.#post({ type: "resize", width, height });
+    }
+
     /** Stop pulling frames and release the bitmap. The engine keeps running. */
     suspend() {
       if (this.#suspended) return;
       this.#suspended = true;
       cancelAnimationFrame(this.#raf);
-      this.#post({ type: "detach", view: this.#name });
+      this.#post({ type: "detach" });
       this.#attached = false;
       this.#pullInFlight = null;
       // Shrinking the canvas drops its backing store.
@@ -172,14 +222,14 @@
 
     disconnectedCallback() {
       cancelAnimationFrame(this.#raf);
-      this.#post({ type: "detach", view: this.#name });
+      this.#post({ type: "detach" });
       this.#channel?.close();
     }
 
     async #showSnapshot(root, width, height) {
       if (!config.snapshot.enabled) return;
       const t0 = performance.now();
-      const key = `${config.snapshot.keyPrefix}${this.#name}`;
+      const key = `${config.snapshot.keyPrefix}${this.#key == null ? this.#name : `${this.#name}:${this.#key}`}`;
       const stored = (await chrome.storage.session.get(key))[key];
       this.snapshot = { found: !!stored, readMs: Math.round((performance.now() - t0) * 10) / 10 };
       if (!stored || this.firstFrameMs !== null) return;
@@ -194,16 +244,17 @@
       this.dispatchEvent(new CustomEvent("snapshot", { detail: this.snapshot }));
     }
 
+    // Every message names the surface it is about and the element sending it.
     #post(msg) {
-      this.#channel?.postMessage(msg);
+      this.#channel?.postMessage({ view: this.#name, key: this.#key, instance: this.#instance, ...msg });
     }
 
     #sendInput(msg) {
-      if (this.#attached) this.#post({ type: "input", view: this.#name, ...msg });
+      if (this.#attached) this.#post({ type: "input", ...msg });
     }
 
     #attach() {
-      this.#post({ type: "attach", view: this.#name, instance: this.#instance });
+      this.#post({ type: "attach", width: this.#width, height: this.#height });
     }
 
     #loop() {
@@ -220,12 +271,12 @@
       if (this.#pullInFlight !== null && performance.now() - this.#pullSentAt < 250) return;
       this.#pullInFlight = ++this.#seq;
       this.#pullSentAt = performance.now();
-      this.#post({ type: "pull", view: this.#name, instance: this.#instance, seq: this.#pullInFlight });
+      this.#post({ type: "pull", seq: this.#pullInFlight });
     }
 
     #onMessage(msg) {
       if (this.#suspended) return;
-      if (msg.type !== "ready" && msg.view !== this.#name) return;
+      if (msg.type !== "ready" && (msg.view !== this.#name || (msg.key ?? null) !== this.#key)) return;
       if (msg.instance && msg.instance !== this.#instance) return;
       switch (msg.type) {
         case "ready":
@@ -233,6 +284,9 @@
           break;
         case "attached":
           this.#attached = true;
+          break;
+        case "hostdrag":
+          this.#handOverDrag(msg.edge);
           break;
         case "frame":
           if (msg.seq === this.#pullInFlight) {
@@ -281,6 +335,33 @@
       }
     }
 
+    // The engine asked for the pointer that just went down to drag this
+    // element's host instead. The engine sees the pointer cancelled, and the
+    // host hears the drag as `hostdrag` events and, inside an injected frame,
+    // messages to the page: phase "start" with the edge, then "move" and
+    // "end", each with the pointer's position in this element.
+    //
+    // Those cover only the pointer while it is over this element. Past its
+    // edge, which is where growing a surface takes it, the browser sends the
+    // pointer to whatever is under it, so the host has to listen there too
+    // (a page can lay a transparent sheet over itself for the length of the
+    // drag). Too late to matter if the pointer has come back up already.
+    #handOverDrag(edge) {
+      const down = this.#down;
+      if (!down) return;
+      this.#down = null;
+      this.#handedOff = true;
+      if (this.#canvas.hasPointerCapture(down.id)) this.#canvas.releasePointerCapture(down.id);
+      this.#sendInput({ kind: "pointer", name: "pointercancel", x: down.x, y: down.y, button: 0, buttons: 0 });
+      this.#reportDrag("start", down, edge);
+    }
+
+    #reportDrag(phase, at, edge = null) {
+      const detail = { phase, edge, x: at.x, y: at.y, screenX: at.screenX, screenY: at.screenY };
+      this.dispatchEvent(new CustomEvent("hostdrag", { detail }));
+      if (EMBEDDED) window.parent.postMessage({ type: MSG.hostDrag, ...detail }, "*");
+    }
+
     #wireInput() {
       const canvas = this.#canvas;
       const kb = this.#kb;
@@ -295,9 +376,31 @@
           if (name === "pointerdown") {
             canvas.setPointerCapture(e.pointerId);
             e.preventDefault();
+            this.#down = { id: e.pointerId, ...local(e), screenX: e.screenX, screenY: e.screenY };
+            // A host may take the rest of a drag away from this element
+            // entirely, release included; a new press means it is over.
+            this.#handedOff = false;
           }
+          if (name === "pointerup" || name === "pointercancel") this.#down = null;
+          if (this.#handedOff) return; // Reported from the window, below.
           this.#sendInput({ kind: "pointer", name, ...local(e), button: e.button, buttons: e.buttons, ...mods(e) });
           kb.focus({ preventScroll: true });
+        });
+      }
+      // During a host drag the surface is being moved or resized under the
+      // pointer, so the pointer is often over this document but not over the
+      // canvas, which catches up a frame later: listen on the whole window.
+      // Screen coordinates are reported too, since they mean the same here as
+      // on the page while this frame moves under the pointer.
+      for (const name of ["pointermove", "pointerup", "pointercancel"]) {
+        window.addEventListener(name, (e) => {
+          if (!this.#handedOff) return;
+          if (name === "pointermove") {
+            this.#reportDrag("move", { ...local(e), screenX: e.screenX, screenY: e.screenY });
+          } else {
+            this.#handedOff = false;
+            this.#reportDrag("end", { ...local(e), screenX: e.screenX, screenY: e.screenY });
+          }
         });
       }
       canvas.addEventListener("contextmenu", (e) => e.preventDefault());
