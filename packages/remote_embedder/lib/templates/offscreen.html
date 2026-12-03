@@ -10,6 +10,8 @@
     </style>
   </head>
   <body>
-    <script src="flutter_bootstrap.js" async></script>
+    <div id="remote-embedder-host"></div>
+    <!-- Not async: the host element above must exist when the engine boots. -->
+    <script src="flutter_bootstrap.js"></script>
   </body>
 </html>

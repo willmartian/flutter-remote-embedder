@@ -45,25 +45,37 @@
   // ---------------------------------------------------------------------------
   // Host element and capture.
   // ---------------------------------------------------------------------------
-  const host = document.createElement("div");
-  host.id = "remote-embedder-host";
-  Object.assign(host.style, {
-    position: "absolute",
-    left: "0",
-    top: "0",
-    width: `${view.width}px`,
-    height: `${view.height}px`,
-    overflow: "hidden",
-    background: view.background,
-  });
-  document.addEventListener("DOMContentLoaded", () => document.body.prepend(host), { once: true });
+  // offscreen.html declares the host element so it exists before the engine
+  // boots regardless of script timing; this only sizes it.
+  let host = null;
+  document.addEventListener(
+    "DOMContentLoaded",
+    () => {
+      host = document.getElementById("remote-embedder-host");
+      if (!host) {
+        host = document.createElement("div");
+        host.id = "remote-embedder-host";
+        document.body.prepend(host);
+      }
+      Object.assign(host.style, {
+        position: "absolute",
+        left: "0",
+        top: "0",
+        width: `${view.width}px`,
+        height: `${view.height}px`,
+        overflow: "hidden",
+        background: view.background,
+      });
+    },
+    { once: true },
+  );
 
   const out = new OffscreenCanvas(1, 1);
   const outCtx = out.getContext("2d");
   const snap = new OffscreenCanvas(1, 1);
   const snapCtx = snap.getContext("2d");
 
-  const flutterView = () => host.querySelector("flutter-view") ?? host.firstElementChild;
+  const flutterView = () => host?.querySelector("flutter-view") ?? host?.firstElementChild ?? null;
 
   function findCanvases() {
     const root = flutterView();
