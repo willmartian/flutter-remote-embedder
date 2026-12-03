@@ -15,7 +15,7 @@ dart run remote_embedder init
 
 | File | Purpose |
 |---|---|
-| `remote_embedder.yaml` | view size, device pixel ratio, snapshot policy |
+| `remote_embedder.yaml` | named views and their sizes, device pixel ratio, snapshot policy |
 | `web/flutter_bootstrap.js` | boots the engine into the runtime's host element |
 | `extension/manifest.json` | permissions `offscreen` + `storage`, CSP with `wasm-unsafe-eval` |
 | `extension/background.js` | `importScripts` of the runtime glue |
@@ -23,7 +23,28 @@ dart run remote_embedder init
 
 `extension/` is yours. Add pages, scripts, icons, locales as usual. Any page
 that loads `remote_embedder/config.js` and `remote_embedder/remote-view.js`
-can host a `<remote-flutter-view>`.
+can host a `<remote-flutter-view view="NAME">`, including pages a content
+script injects into web sites as iframes (list them under
+`web_accessible_resources`).
+
+## Views
+
+The engine runs in multi-view mode: one engine view per entry under `views:`
+in `remote_embedder.yaml`, all alive at once in the same warm engine. On the
+Dart side, run the app with `runWidget` and `RemoteViewApp`, and pick a tree
+per view:
+
+```dart
+runWidget(RemoteViewApp(builder: (context) {
+  return switch (RemoteEmbedder.viewName(context)) {
+    'inline-menu' => const InlineMenuApp(),
+    _ => const MainApp(),
+  };
+}));
+```
+
+Natively there is one implicit view and `viewName` returns null, so the same
+`main.dart` works everywhere. Views have fixed sizes for now.
 
 ## Build
 
@@ -47,7 +68,9 @@ build/extension/
 import 'package:remote_embedder/remote_embedder.dart';
 
 RemoteEmbedder.isActive;          // running inside the embedder's offscreen document
-RemoteEmbedder.isAttached;        // a remote view is currently open
+RemoteEmbedder.isAttached;        // some remote view is currently open
+RemoteEmbedder.attachedViews;     // their names
+RemoteEmbedder.viewName(context); // which view this widget tree renders
 RemoteEmbedder.onAttachChanged;   // Stream<bool>
 RemoteEmbedder.clearSnapshot();   // call on lock / logout
 RemoteEmbedder.snapshotNow();     // don't wait for the idle debounce
@@ -58,8 +81,18 @@ All calls are no-ops outside the embedder, so `flutter run` keeps working.
 
 ## `<remote-flutter-view>`
 
-Attributes: `width`, `height` (default from config), `debug` (stats overlay).
-Properties: `firstFrameMs`, `snapshot`. Events: `firstframe`, `snapshot`.
+Attributes: `view` (default: first configured view), `width`, `height`
+(default from config), `debug` (stats overlay).
+Properties: `firstFrameMs`, `resumeFrameMs`, `snapshot`. Methods: `suspend()`,
+`resume()`. Events: `firstframe`, `snapshot`, `suspend`, `resume`.
+
+A suspended element stops pulling frames and drops its bitmap, while the
+engine keeps running; resuming costs one attach and one frame. The element
+suspends itself while its tab is hidden. For a surface injected into a web
+page, load it as `page.html#suspended` so it starts idle, and have the content
+script control it with `frame.contentWindow.postMessage({type:
+"remote-embedder:resume"}, "*")` and `"remote-embedder:suspend"`, which is how
+a pre-injected menu appears with no load cost.
 
 ## Snapshots
 
@@ -86,5 +119,5 @@ is mirrored through a hidden textarea with a revision counter. These depend on
 Flutter web engine internals; the package is tested against Flutter 3.38.
 
 Not yet supported: accessibility (the view is a bitmap; a semantics bridge is
-the planned fix), IME composition, resizing views, platform views, multiple
-views, Firefox, Safari.
+the planned fix), IME composition, resizing views, platform views, Firefox,
+Safari.

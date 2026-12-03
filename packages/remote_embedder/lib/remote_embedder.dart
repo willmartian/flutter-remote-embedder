@@ -5,3 +5,4 @@
 library;
 
 export 'src/remote_embedder_stub.dart' if (dart.library.js_interop) 'src/remote_embedder_web.dart';
+export 'src/remote_view_app.dart';

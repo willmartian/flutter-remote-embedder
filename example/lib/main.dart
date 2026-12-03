@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:remote_embedder/remote_embedder.dart';
 
-void main() => runApp(const RemoteEmbedderApp());
+// Multi-view mode has no implicit view, so the app is run with runWidget and
+// one tree per engine view. This example configures a single view, "popup".
+void main() => runWidget(RemoteViewApp(builder: (context) => const RemoteEmbedderApp()));
 
 class RemoteEmbedderApp extends StatelessWidget {
   const RemoteEmbedderApp({super.key});

@@ -1,6 +1,15 @@
+import 'package:flutter/widgets.dart';
+
 /// Non-web platforms: the embedder never exists.
 class RemoteEmbedder {
   RemoteEmbedder._();
+
+  /// The configured name of the engine view that contains [context], or null
+  /// when not running inside the embedder (native, `flutter run`).
+  static String? viewName(BuildContext context) => null;
+
+  /// Names of the views that currently have a remote view attached.
+  static List<String> get attachedViews => const [];
 
   /// Whether the app is running inside the embedder's offscreen document.
   static bool get isActive => false;

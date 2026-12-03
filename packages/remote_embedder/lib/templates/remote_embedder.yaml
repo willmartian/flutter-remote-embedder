@@ -2,16 +2,20 @@
 extension_dir: extension        # developer-owned extension sources (manifest, popup, ...)
 output_dir: build/extension     # loadable unpacked extension (generated)
 
-view:
-  width: 400
-  height: 600
-  device_pixel_ratio: 2
-  background: "#ffffff"         # painted before the first frame; match your app's scaffold color
+device_pixel_ratio: 2
+background: "#ffffff"           # painted before the first frame; match your app's scaffold color
+
+# One engine view per surface. A <remote-flutter-view view="NAME"> shows one.
+# The Dart side tells views apart with RemoteEmbedder.viewName(context).
+views:
+  popup:
+    width: 400
+    height: 600
 
 snapshot:
-  enabled: true                 # keep the last frame in chrome.storage.session (memory-only)
+  enabled: true                 # keep each view's last frame in chrome.storage.session (memory-only)
   idle_ms: 250
   quality: 0.85
 
 offscreen:
-  justification: "Hosts a persistent Flutter engine whose frames are streamed to the popup."
+  justification: "Hosts a persistent Flutter engine whose frames are streamed to extension pages."

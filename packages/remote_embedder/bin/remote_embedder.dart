@@ -57,20 +57,29 @@ class Config {
   String get extensionDir => _get(['extension_dir'], 'extension');
   String get outputDir => _get(['output_dir'], 'build/extension');
 
+  Map<String, Object> _views() {
+    final raw = _get<YamlMap?>(['views'], null);
+    if (raw == null || raw.isEmpty) throw _Failure('$_configFile must declare at least one entry under `views:`');
+    return {
+      for (final entry in raw.entries)
+        entry.key.toString(): {
+          'width': (entry.value as YamlMap)['width'] ?? 400,
+          'height': (entry.value as YamlMap)['height'] ?? 600,
+        },
+    };
+  }
+
   /// The JSON object exposed to the runtime as `REMOTE_EMBEDDER_CONFIG`.
   Map<String, Object> toRuntimeConfig() => {
         'channel': _get(['channel'], 'remote-embedder'),
-        'view': {
-          'width': _get(['view', 'width'], 400),
-          'height': _get(['view', 'height'], 600),
-          'devicePixelRatio': _get(['view', 'device_pixel_ratio'], 2),
-          'background': _get(['view', 'background'], '#ffffff'),
-        },
+        'devicePixelRatio': _get(['device_pixel_ratio'], 2),
+        'background': _get(['background'], '#ffffff'),
+        'views': _views(),
         'snapshot': {
           'enabled': _get(['snapshot', 'enabled'], true),
           'idleMs': _get(['snapshot', 'idle_ms'], 250),
           'quality': _get(['snapshot', 'quality'], 0.85),
-          'key': 'remoteEmbedder.snapshot',
+          'keyPrefix': 'remoteEmbedder.snapshot.',
         },
         'offscreen': {
           'url': 'flutter/offscreen.html',
@@ -80,6 +89,8 @@ class Config {
           'ensureOffscreen': 'remote-embedder:ensure-offscreen',
           'snapshot': 'remote-embedder:snapshot',
           'clearSnapshot': 'remote-embedder:clear-snapshot',
+          'suspendView': 'remote-embedder:suspend',
+          'resumeView': 'remote-embedder:resume',
         },
       };
 }

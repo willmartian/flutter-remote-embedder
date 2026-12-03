@@ -1,14 +1,14 @@
 // Remote embedder runtime: view side.
-// Defines <remote-flutter-view>: a canvas showing whatever the engine rendered,
-// a snapshot layer for the first paint, and input forwarding. Load config.js
-// and this file in <head> so the element upgrades during parsing.
+// Defines <remote-flutter-view view="NAME">: a canvas showing whatever the
+// engine rendered for that view, a snapshot layer for the first paint, and
+// input forwarding. Load config.js and this file in <head> so the element
+// upgrades during parsing.
 (() => {
   const config = self.REMOTE_EMBEDDER_CONFIG;
-  const view = config.view;
   const MSG = config.messages;
 
   const STYLE = `
-    :host { position: relative; display: block; overflow: hidden; background: ${view.background}; }
+    :host { position: relative; display: block; overflow: hidden; background: ${config.background}; }
     canvas { position: relative; z-index: 1; display: block; cursor: default; }
     img { position: absolute; left: 0; top: 0; z-index: 0; }
     textarea { position: fixed; left: -1000px; top: 0; width: 1px; height: 1px; opacity: 0; }
@@ -18,7 +18,13 @@
     }
   `;
 
+  // Inside an iframe (a surface injected into a web page) the element must not
+  // take keyboard focus on its own: that would steal focus from the page's
+  // field and the host page would treat it as a blur. It focuses on click only.
+  const EMBEDDED = window.top !== window;
+
   class RemoteFlutterView extends HTMLElement {
+    #name = null;
     #channel = null;
     #canvas = null;
     #ctx = null;
@@ -34,25 +40,51 @@
     #textRev = 0;
     #raf = 0;
     #openedAt = performance.now();
+    #suspended = false;
+    // Several elements may show the same view (one per tab). Frames are
+    // addressed to the element that pulled them.
+    #instance = crypto.randomUUID();
+    #width = 0;
+    #height = 0;
+    #resumedAt = 0;
 
     /** Milliseconds from element creation to the first live frame, or null. */
     firstFrameMs = null;
+    /** Milliseconds from the last resume() to its first live frame, or null. */
+    resumeFrameMs = null;
     /** Details about the snapshot shown before the first live frame, if any. */
     snapshot = null;
 
+    /** Name of the engine view this element shows. */
+    get view() {
+      return this.#name;
+    }
+
     connectedCallback() {
-      const width = Number(this.getAttribute("width")) || view.width;
-      const height = Number(this.getAttribute("height")) || view.height;
-      const dpr = view.devicePixelRatio;
+      this.#name = this.getAttribute("view") ?? Object.keys(config.views)[0];
+      const size = config.views[this.#name];
+      if (!size) {
+        console.error(`[remote-embedder] unknown view "${this.#name}"; configured: ${Object.keys(config.views).join(", ")}`);
+        return;
+      }
+      const width = Number(this.getAttribute("width")) || size.width;
+      const height = Number(this.getAttribute("height")) || size.height;
+      this.#width = width;
+      this.#height = height;
+      const dpr = config.devicePixelRatio;
       const root = this.attachShadow({ mode: "open" });
       root.innerHTML = `<style>${STYLE}</style>`;
 
       this.style.width = `${width}px`;
       this.style.height = `${height}px`;
 
+      // Start idle when the page was loaded as `...#suspended` (a pre-injected,
+      // hidden surface). The host resumes it with a postMessage when shown.
+      this.#suspended = location.hash.includes("suspended");
+
       this.#canvas = document.createElement("canvas");
-      this.#canvas.width = width * dpr;
-      this.#canvas.height = height * dpr;
+      this.#canvas.width = this.#suspended ? 1 : width * dpr;
+      this.#canvas.height = this.#suspended ? 1 : height * dpr;
       this.#canvas.style.width = `${width}px`;
       this.#canvas.style.height = `${height}px`;
       root.append(this.#canvas);
@@ -70,30 +102,85 @@
         root.append(this.#stats);
       }
 
-      this.#showSnapshot(root, width, height);
       this.#wireInput();
+      this.#wireLifecycle();
 
       this.#channel = new BroadcastChannel(config.channel);
       this.#channel.onmessage = ({ data }) => this.#onMessage(data);
-      window.addEventListener("pagehide", () => this.#post({ type: "detach" }), { once: true });
+      window.addEventListener("pagehide", () => this.#post({ type: "detach", view: this.#name }), { once: true });
       chrome.runtime.sendMessage({ type: MSG.ensureOffscreen }).then(
-        () => this.#attach(),
-        () => this.#attach(),
+        () => this.#suspended || this.#attach(),
+        () => this.#suspended || this.#attach(),
       );
+      if (!this.#suspended) {
+        this.#showSnapshot(root, width, height);
+        this.#attach();
+        this.#loop();
+      }
+    }
+
+    /** Stop pulling frames and release the bitmap. The engine keeps running. */
+    suspend() {
+      if (this.#suspended) return;
+      this.#suspended = true;
+      cancelAnimationFrame(this.#raf);
+      this.#post({ type: "detach", view: this.#name });
+      this.#attached = false;
+      this.#pullInFlight = null;
+      // Shrinking the canvas drops its backing store.
+      this.#canvas.width = 1;
+      this.#canvas.height = 1;
+      this.shadowRoot.querySelector("img")?.remove();
+      this.dispatchEvent(new CustomEvent("suspend"));
+    }
+
+    /** Resume after suspend(): re-attach and pull frames again. */
+    resume() {
+      if (!this.#suspended) return;
+      this.#suspended = false;
+      this.#resumedAt = performance.now();
+      this.resumeFrameMs = null;
+      const dpr = config.devicePixelRatio;
+      this.#canvas.width = this.#width * dpr;
+      this.#canvas.height = this.#height * dpr;
+      if (this.#frames === 0) this.#showSnapshot(this.shadowRoot, this.#width, this.#height);
       this.#attach();
       this.#loop();
+      this.dispatchEvent(new CustomEvent("resume"));
+    }
+
+    #wireLifecycle() {
+      // A host page (content script) controls an injected surface with
+      // postMessage, since it cannot reach into the extension-origin frame.
+      window.addEventListener("message", (e) => {
+        if (e.source !== window.parent || typeof e.data?.type !== "string") return;
+        if (e.data.type === MSG.suspendView) this.suspend();
+        if (e.data.type === MSG.resumeView) this.resume();
+      });
+      // No point pulling frames for a tab the user cannot see.
+      let hiddenByVisibility = false;
+      document.addEventListener("visibilitychange", () => {
+        if (document.hidden && !this.#suspended) {
+          hiddenByVisibility = true;
+          this.suspend();
+        } else if (!document.hidden && hiddenByVisibility) {
+          hiddenByVisibility = false;
+          this.resume();
+        }
+      });
     }
 
     disconnectedCallback() {
       cancelAnimationFrame(this.#raf);
-      this.#post({ type: "detach" });
+      this.#post({ type: "detach", view: this.#name });
       this.#channel?.close();
     }
 
     async #showSnapshot(root, width, height) {
       if (!config.snapshot.enabled) return;
       const t0 = performance.now();
-      const stored = (await chrome.storage.session.get(config.snapshot.key))[config.snapshot.key];
+      const key = `${config.snapshot.keyPrefix}${this.#name}`;
+      const stored = (await chrome.storage.session.get(key))[key];
       this.snapshot = { found: !!stored, readMs: Math.round((performance.now() - t0) * 10) / 10 };
       if (!stored || this.firstFrameMs !== null) return;
       const img = new Image();
@@ -112,14 +199,15 @@
     }
 
     #sendInput(msg) {
-      if (this.#attached) this.#post({ type: "input", ...msg });
+      if (this.#attached) this.#post({ type: "input", view: this.#name, ...msg });
     }
 
     #attach() {
-      this.#post({ type: "attach" });
+      this.#post({ type: "attach", view: this.#name, instance: this.#instance });
     }
 
     #loop() {
+      if (this.#suspended) return;
       this.#pull();
       if (this.#stats && this.#frames > 0 && this.#frames % 30 === 0) {
         this.#stats.textContent = `first ${this.firstFrameMs}ms · ${this.#frames} frames · rtt ${(this.#latencySum / this.#seq).toFixed(1)}ms`;
@@ -132,10 +220,13 @@
       if (this.#pullInFlight !== null && performance.now() - this.#pullSentAt < 250) return;
       this.#pullInFlight = ++this.#seq;
       this.#pullSentAt = performance.now();
-      this.#post({ type: "pull", seq: this.#pullInFlight });
+      this.#post({ type: "pull", view: this.#name, instance: this.#instance, seq: this.#pullInFlight });
     }
 
     #onMessage(msg) {
+      if (this.#suspended) return;
+      if (msg.type !== "ready" && msg.view !== this.#name) return;
+      if (msg.instance && msg.instance !== this.#instance) return;
       switch (msg.type) {
         case "ready":
           this.#attach();
@@ -165,6 +256,7 @@
         return;
       }
       this.#frames++;
+      if (this.resumeFrameMs === null && this.#resumedAt) this.resumeFrameMs = Math.round(performance.now() - this.#resumedAt);
       if (this.firstFrameMs === null) {
         this.firstFrameMs = Math.round(performance.now() - this.#openedAt);
         this.shadowRoot.querySelector("img")?.remove();
@@ -233,8 +325,10 @@
         }
         this.#sendInput({ kind: "text", rev: ++this.#textRev, value: kb.value, start: kb.selectionStart, end: kb.selectionEnd });
       });
-      kb.addEventListener("blur", () => setTimeout(() => kb.focus({ preventScroll: true }), 0));
-      kb.focus({ preventScroll: true });
+      if (!EMBEDDED) {
+        kb.addEventListener("blur", () => setTimeout(() => kb.focus({ preventScroll: true }), 0));
+        kb.focus({ preventScroll: true });
+      }
     }
   }
 
